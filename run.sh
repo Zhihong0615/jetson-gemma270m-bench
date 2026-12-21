@@ -46,9 +46,13 @@ if ! command -v tegrastats >/dev/null 2>&1; then
   echo "ERROR: tegrastats not found on PATH" >&2
   exit 1
 fi
-if ! timeout 1 tegrastats --interval 200 >/dev/null 2>&1; then
-  echo "tegrastats needs sudo privileges; will invoke with sudo -n / sudo."
-  TEGRA_CMD="sudo tegrastats"
+if [ "$(id -u)" -ne 0 ]; then
+  timeout 1 tegrastats --interval 200 >/dev/null 2>&1
+  trc=$?
+  if [ "$trc" -ne 0 ] && [ "$trc" -ne 124 ]; then
+    echo "tegrastats needs sudo; please run this script with: sudo env HOME=\"$HOME\" bash $0"
+    exit 1
+  fi
 fi
 
 echo "=== [2/5] Build llama.cpp (CUDA sm_87) ==="
@@ -90,7 +94,7 @@ run_phase() {
   echo "--- Phase: $name ---"
   local tlog="$OUT/tegra_${name}.log"
   local jout="$OUT/bench_${name}.json"
-  $TEGRA_CMD --interval 100 --logfile "$tlog" >/dev/null 2>&1 &
+  $TEGRA_CMD --interval 100 > "$tlog" 2>&1 &
   local tpid=$!
   sleep 1
   if [ "$1" = "__IDLE__" ]; then
@@ -99,7 +103,9 @@ run_phase() {
     "$@" -o json > "$jout" 2> "$OUT/bench_${name}.stderr"
   fi
   sleep 1
-  if [ "$TEGRA_CMD" = "sudo tegrastats" ]; then sudo kill -TERM "$tpid" 2>/dev/null || sudo pkill -TERM -x tegrastats 2>/dev/null || true; else kill -TERM "$tpid" 2>/dev/null || true; fi
+  kill -TERM "$tpid" 2>/dev/null || true
+  sleep 0.3
+  kill -KILL "$tpid" 2>/dev/null || true
   wait "$tpid" 2>/dev/null || true
 }
 
