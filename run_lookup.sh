@@ -103,18 +103,32 @@ run_one() {
   wait "$tpid" 2>/dev/null || true
 }
 
-echo "=== [2/3] Running AR vs PLD (n=256, temp=0 greedy, -ngl 99) ==="
+# For AR baseline, prefer llama-completion if present, else llama-cli --single-turn (no -no-cnv)
+AR_BIN="$LLAMA_DIR/build/bin/llama-completion"
+if [ -x "$AR_BIN" ]; then
+  AR_EXTRA=(-no-cnv)
+else
+  AR_BIN="$CLI"
+  if echo "$HELP" | grep -q -- '--single-turn'; then
+    AR_EXTRA=(--single-turn)
+  else
+    AR_EXTRA=()
+  fi
+fi
+echo "AR_BIN=$AR_BIN AR_EXTRA=${AR_EXTRA[*]:-}" | tee -a "$OUT/info.txt"
+
+echo "=== [2/3] Running AR vs PLD (n=512, temp=0 greedy, -ngl 99) ==="
 for pname in rag code qa summary; do
   pf="$OUT/prompt_${pname}.txt"
   echo "--- $pname: AR ---"
-  CMD_AR=("$CLI" -m "$MODEL" -ngl 99 -n 256 --temp 0 --no-display-prompt -no-cnv -f "$pf")
+  CMD_AR=("$AR_BIN" -m "$MODEL" -ngl 99 -n 512 --temp 0 --no-display-prompt ${AR_EXTRA[@]+"${AR_EXTRA[@]}"} -f "$pf")
   run_one ar "$pname" CMD_AR
 
   echo "--- $pname: PLD ($MODE) ---"
   if [ "$MODE" = "llama-lookup" ]; then
-    CMD_PLD=("$LOOKUP" -m "$MODEL" -ngl 99 -n 256 --temp 0 --draft-max 3 -f "$pf")
+    CMD_PLD=("$LOOKUP" -m "$MODEL" -ngl 99 -n 512 --temp 0 --spec-draft-n-max 3 -f "$pf")
   else
-    CMD_PLD=("$CLI" -m "$MODEL" -ngl 99 -n 256 --temp 0 --no-display-prompt -no-cnv "${SPEC_ARGS[@]}" -f "$pf")
+    CMD_PLD=("$AR_BIN" -m "$MODEL" -ngl 99 -n 512 --temp 0 --no-display-prompt ${AR_EXTRA[@]+"${AR_EXTRA[@]}"} "${SPEC_ARGS[@]}" -f "$pf")
   fi
   run_one pld "$pname" CMD_PLD
 done
@@ -134,17 +148,27 @@ def parse_tegra(path):
 
 def parse_eval(path):
     txt = path.read_text(errors="replace")
-    # Support both old/new llama.cpp timing printouts
-    m = re.search(r"eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*tokens.*?([\d.]+)\s*tokens per second", txt)
-    if not m:
-        m = re.search(r"Generation:\s*([\d.]+)\s*t/s", txt)
-        return (None, float(m.group(1))) if m else (None, None)
-    return int(m.group(1)), float(m.group(2))
+    # Match llama-lookup ("decoded 512 tokens in 3.210 seconds, speed: 159.50 t/s")
+    m = re.search(r"decoded\s+(\d+)\s+tokens\s+in\s+[\d.]+\s+s(?:econds)?,\s+speed:\s+([\d.]+)\s*t/s", txt, re.I)
+    if m:
+        return int(m.group(1)), float(m.group(2))
+    # Match standard llama-cli ("eval time = ... / N tokens ... X tokens per second")
+    m = re.search(r"(?<!prompt )eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*(?:tokens|runs).*?([\d.]+)\s*tokens per second", txt)
+    if m:
+        return int(m.group(1)), float(m.group(2))
+    m = re.search(r"Generation:\s*([\d.]+)\s*t/s", txt)
+    if m:
+        return None, float(m.group(1))
+    return None, None
 
 def parse_draft(path):
     txt = path.read_text(errors="replace")
-    m = re.search(r"draft acceptance rate\s*=\s*([\d.]+)|accepted\s*=\s*(\d+)\s*/\s*(\d+)", txt, re.I)
-    return m.group(0) if m else ""
+    parts = re.findall(r"(?:n_draft|drafted|accepted|n_accept|accept(?:ance)?(?:\s*rate)?)[^\n,]{0,30}", txt, re.I)
+    return "; ".join(p.strip() for p in parts[:3])
+
+def parse_emc_max(path):
+    freqs = [int(x) for x in re.findall(r"EMC_FREQ\s+\d+%@(\d+)", path.read_text(errors="replace"))]
+    return max(freqs) if freqs else None
 
 rows = []
 print("\n| Prompt | Mode | Decode tok/s | VDD_IN (W) | tok/J | Draft info |")
@@ -156,7 +180,12 @@ for pname in ["rag", "code", "qa", "summary"]:
         dr = parse_draft(out / f"out_{mode}_{pname}.log")
         tpj = (tps/w) if (tps and w) else None
         rows.append(dict(prompt=pname, mode=mode, tokens=toks, tok_s=tps, vdd_in_W=w, tok_per_J=tpj, draft=dr))
-        print(f"| {pname} | {mode} | {f'{tps:.2f}' if tps else 'ERR'} | {f'{w:.2f}' if w else 'n/a'} | {f'{tpj:.2f}' if tpj else 'n/a'} | {dr} |")
+        emc = parse_emc_max(out / f"tegra_{mode}_{pname}.log")
+        extra = f"{dr} (EMCmax={emc}MHz)" if emc else dr
+        print(f"| {pname} | {mode} | {f'{tps:.2f}' if tps else 'ERR'} | {f'{w:.2f}' if w else 'n/a'} | {f'{tpj:.2f}' if tpj else 'n/a'} | {extra} |")
+        if tps is None:
+            tail = (out / f"out_{mode}_{pname}.log").read_text(errors="replace")[-300:].replace("\n", " | ")
+            print(f"  [ERR tail {mode}/{pname}]: {tail}")
 
 for mode in ["ar", "pld"]:
     sub = [r for r in rows if r["mode"] == mode and r["tok_s"] and r["vdd_in_W"]]
