@@ -99,7 +99,7 @@ run_phase() {
     "$@" -o json > "$jout" 2> "$OUT/bench_${name}.stderr"
   fi
   sleep 1
-  kill -TERM "$tpid" 2>/dev/null || true
+  if [ "$TEGRA_CMD" = "sudo tegrastats" ]; then sudo kill -TERM "$tpid" 2>/dev/null || sudo pkill -TERM -x tegrastats 2>/dev/null || true; else kill -TERM "$tpid" 2>/dev/null || true; fi
   wait "$tpid" 2>/dev/null || true
 }
 
